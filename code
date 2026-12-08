@@ -1,16 +1,149 @@
+"""Financial Security Intelligence Pipeline 
+
+금융 거래 로그(합성)에 PySpark KMeans 이상 탐지와 규칙 기반 Threat Intelligence 점수를 결합해
+거래별 Fraud Score(0~100)를 계산합니다.
+
+실행:  pip install pyspark==3.5.0 pandas numpy   (Java 필요)
+       python fraud_pipeline.py
+"""
+import os
+from datetime import datetime, timedelta
+
+import numpy as np
 import pandas as pd
-from core.unified_pipeline import run_pipeline
-pd.set_option("display.width", 220); pd.set_option("display.max_columns", 30)
+from pyspark.ml import Pipeline
+from pyspark.ml.clustering import KMeans
+from pyspark.ml.feature import StandardScaler, VectorAssembler
+from pyspark.ml.functions import vector_to_array
+from pyspark.sql import SparkSession, functions as F
 
-df = run_pipeline(n_logs=3000)
-print("총 거래 수:", len(df))
-print(df.sort_values("fraud_score", ascending=False)
-        [["tx_id","amount","country","failed_login_1h","src_ip","anomaly_score","ti_score","fraud_score","is_injected_anomaly"]].head(10))
+# ---------------------------------------------------------------- Threat Intel 규칙
+HIGH_RISK_COUNTRIES = {"RU", "CN", "KP", "IR"}
+MALICIOUS_IPS = {"10.0.0.13", "10.0.0.37", "10.0.0.99", "10.0.0.128", "10.0.0.201"}  # 데모용
+COUNTRY_RISK = {"KR": 0.1, "US": 0.2, "JP": 0.3, "CN": 0.7, "RU": 0.8, "KP": 1.0, "IR": 0.9}
+BASE_TIME = datetime(2026, 1, 1, 23, 59, 0)  # 고정 기준 시각 -> 재현 가능
 
-# 평가: 주입한 이상 거래를 상위에서 얼마나 잡는가
-n_anom = int(df["is_injected_anomaly"].sum())
-top = df.nlargest(n_anom, "fraud_score")
-print(f"\n주입 이상 거래 {n_anom}건 / Top-{n_anom} 적중: {int(top['is_injected_anomaly'].sum())}건 (precision@K={top['is_injected_anomaly'].mean():.2%})")
-print("클러스터 크기:", df["cluster"].value_counts().to_dict())
-print("anomaly_score 분위수:", df["anomaly_score"].quantile([.5,.9,.98,.99]).round(3).to_dict())
 
+def calc_ti_scores(df: pd.DataFrame) -> pd.Series:
+    """악성 IP +50 / 고위험 국가 +20 / 로그인 실패 3회 이상 +10 / 200만 이상 WEB 거래 +10 (상한 100)"""
+    score = pd.Series(0.0, index=df.index)
+    score += df["src_ip"].isin(MALICIOUS_IPS) * 50.0
+    score += df["country"].isin(HIGH_RISK_COUNTRIES) * 20.0
+    score += (df["failed_login_1h"] >= 3) * 10.0
+    score += ((df["amount"] >= 2_000_000) & (df["device_type"] == "WEB")) * 10.0
+    return score.clip(upper=100.0)
+
+
+# ---------------------------------------------------------------- 합성 로그 생성
+def generate_finance_logs(n: int = 5000, seed: int = 42, anomaly_rate: float = 0.02) -> pd.DataFrame:
+    """정상 거래 + 이상 거래(anomaly_rate) 주입. is_injected_anomaly 는 평가 전용 정답 라벨."""
+    rng = np.random.default_rng(seed)
+
+    ts = [BASE_TIME - timedelta(minutes=int(m)) for m in rng.integers(0, 60 * 24 * 7, n)]
+    country = rng.choice(["KR", "US", "JP", "CN", "RU"], n, p=[0.80, 0.08, 0.08, 0.02, 0.02])
+    device = rng.choice(["MOBILE", "WEB"], n, p=[0.65, 0.35])
+    amount = np.round(rng.lognormal(10.5, 0.9, n).clip(1_000, 1_500_000), 2)
+    failed = rng.poisson(0.4, n).clip(0, 4)
+    src_ip = np.array([f"10.0.0.{x}" for x in rng.integers(1, 255, n)], dtype=object)
+
+    # 이상 거래: 새벽 / 고위험 국가 / 고액 / 로그인 실패 다수 / WEB, 절반은 악성 IP
+    is_anom = np.zeros(n, dtype=int)
+    idx = rng.choice(n, int(n * anomaly_rate), replace=False)
+    is_anom[idx] = 1
+    k = len(idx)
+    ts = np.array(ts, dtype=object)
+    for i in idx:
+        ts[i] = ts[i].replace(hour=int(rng.integers(0, 6)))
+    country[idx] = rng.choice(["CN", "RU", "KP", "IR"], k)
+    amount[idx] = np.round(rng.uniform(2_000_000, 8_000_000, k), 2)
+    failed[idx] = rng.integers(4, 10, k)
+    device[idx] = "WEB"
+    mal = rng.choice(sorted(MALICIOUS_IPS), k)
+    src_ip[idx] = np.where(rng.random(k) < 0.5, mal, src_ip[idx])
+
+    return pd.DataFrame({
+        "tx_id": np.arange(1, n + 1),
+        "timestamp": [t.isoformat() for t in ts],
+        "user_id": rng.integers(10_000, 100_000, n),
+        "amount": amount,
+        "country": country,
+        "src_ip": src_ip,
+        "dst_ip": [f"192.168.0.{x}" for x in rng.integers(1, 255, n)],
+        "device_type": device,
+        "failed_login_1h": failed.astype(int),
+        "is_injected_anomaly": is_anom,
+    })
+
+
+# ---------------------------------------------------------------- Spark 이상 탐지
+def run_spark_anomaly_detection(pdf: pd.DataFrame, k: int = 4, seed: int = 42) -> pd.DataFrame:
+    """KMeans 후 '소속 클러스터 중심까지의 거리'를 이상 점수(0~1)로 사용 (상위 1% 거리를 1.0으로 클리핑)."""
+    spark = (SparkSession.builder.master("local[*]").appName("FinancialSecurityPipeline")
+             .config("spark.sql.shuffle.partitions", "8")
+             .config("spark.ui.showConsoleProgress", "false").getOrCreate())
+    try:
+        risk = F.create_map(*[F.lit(x) for kv in COUNTRY_RISK.items() for x in kv])
+        df = spark.createDataFrame(pdf)
+        df = (df.withColumn("country_risk", F.coalesce(risk[F.col("country")], F.lit(0.5)))
+                .withColumn("amount_log", F.log1p("amount"))
+                .withColumn("is_night", F.when(F.hour(F.to_timestamp("timestamp")) <= 6, 1.0).otherwise(0.0)))
+
+        model = Pipeline(stages=[
+            VectorAssembler(inputCols=["amount_log", "failed_login_1h", "country_risk", "is_night"],
+                            outputCol="features_raw"),
+            StandardScaler(inputCol="features_raw", outputCol="features_scaled", withMean=True, withStd=True),
+            KMeans(featuresCol="features_scaled", predictionCol="cluster", k=k, seed=seed),
+        ]).fit(df)
+        res = model.transform(df)
+
+        # Spark SQL 고차함수로 중심까지의 유클리드 거리 계산 (Python UDF 미사용)
+        centers = model.stages[-1].clusterCenters()
+        center_map = F.create_map(*[x for c, ctr in enumerate(centers)
+                                    for x in (F.lit(c), F.array(*[F.lit(float(v)) for v in ctr]))])
+        res = res.withColumn("_vec", vector_to_array("features_scaled"))
+        sq = F.zip_with("_vec", center_map[F.col("cluster")], lambda a, b: (a - b) * (a - b))
+        res = res.withColumn("dist", F.sqrt(F.aggregate(sq, F.lit(0.0), lambda acc, x: acc + x)))
+
+        p99 = res.approxQuantile("dist", [0.99], 0.001)[0] or 1.0
+        res = res.withColumn("anomaly_score", F.least(F.col("dist") / F.lit(p99), F.lit(1.0)))
+        return res.select("tx_id", "cluster", "anomaly_score").toPandas().set_index("tx_id")
+    finally:
+        spark.stop()
+
+
+# ---------------------------------------------------------------- 점수 결합 / 파이프라인
+def combine_scores(df: pd.DataFrame, w_anom: float = 0.6, w_ti: float = 0.4) -> pd.DataFrame:
+    """fraud_score = (0.6 * anomaly + 0.4 * TI/100) * 100"""
+    df = df.copy()
+    df["fraud_score"] = (w_anom * df["anomaly_score"].fillna(0.0)
+                         + w_ti * df["ti_score"].fillna(0.0) / 100.0) * 100.0
+    return df
+
+
+def run_pipeline(n_logs: int = 3000) -> pd.DataFrame:
+    base = generate_finance_logs(n=n_logs)
+    merged = base.join(run_spark_anomaly_detection(base), on="tx_id")
+    merged["ti_score"] = calc_ti_scores(merged)
+    merged = combine_scores(merged)
+
+    os.makedirs("data", exist_ok=True)
+    merged.to_csv("data/final_fraud_scored_logs.csv", index=False)
+    return merged
+
+
+if __name__ == "__main__":
+    pd.set_option("display.width", 220)
+    pd.set_option("display.max_columns", 30)
+
+    df = run_pipeline(n_logs=3000)
+    print("총 거래 수:", len(df))
+    print(df.sort_values("fraud_score", ascending=False)
+            [["tx_id", "amount", "country", "failed_login_1h", "src_ip",
+              "anomaly_score", "ti_score", "fraud_score", "is_injected_anomaly"]].head(10))
+
+    # 평가: 주입한 이상 거래를 상위에서 얼마나 잡는가 (구조 검증용, 실제 성능 아님)
+    n_anom = int(df["is_injected_anomaly"].sum())
+    top = df.nlargest(n_anom, "fraud_score")
+    print(f"\n주입 이상 거래 {n_anom}건 / Top-{n_anom} 적중: {int(top['is_injected_anomaly'].sum())}건 "
+          f"(precision@K={top['is_injected_anomaly'].mean():.2%})")
+    print("클러스터 크기:", df["cluster"].value_counts().to_dict())
